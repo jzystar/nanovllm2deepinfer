@@ -11,6 +11,7 @@ from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 
+from time import perf_counter
 
 class ModelRunner:
 
@@ -31,6 +32,10 @@ class ModelRunner:
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        self.forward_start = torch.cuda.Event(enable_timing=True)
+        self.forward_end = torch.cuda.Event(enable_timing=True)
+        self.sample_end = torch.cuda.Event(enable_timing=True)
+        self.last_timing = {}
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -212,11 +217,34 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        t0 = perf_counter()
+
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        t1 = perf_counter()
+
+        self.forward_start.record()
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        self.forward_end.record()
+        t2 = perf_counter()
+        token_ids = None
+        sampled = self.sampler(logits, temperatures) if self.rank == 0 else None
+        self.sample_end.record()
+        token_ids = sampled.tolist() if self.rank == 0 else None
+        t3 = perf_counter()
         reset_context()
+        if self.rank == 0:
+            self.last_timing = {
+                "cpu_prepare": t1 - t0,
+                "cpu_launch": t2 - t1,
+                "cpu_sample_wait": t3 - t2,
+                "gpu_forward": self.forward_start.elapsed_time(
+                    self.forward_end
+                ) / 1000,
+                "gpu_sample": self.forward_end.elapsed_time(
+                    self.sample_end
+                ) / 1000,
+            }
         return token_ids
 
     @torch.inference_mode()
