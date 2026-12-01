@@ -11,7 +11,7 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
 
-from nanovllm.engine.stats import StepRecord
+from nanovllm.engine.stats import RequestRecord,StepRecord
 
 class LLMEngine:
 
@@ -35,6 +35,7 @@ class LLMEngine:
         self.scheduler = Scheduler(config)
         self.step_records = []
         self.trace = None
+        self.request_records = []
         atexit.register(self.exit)
 
     def exit(self):
@@ -59,17 +60,33 @@ class LLMEngine:
         t2 = perf_counter()
 
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        finished_seqs = [seq for seq in seqs if seq.is_finished]
+
+        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in finished_seqs]
+        for seq in finished_seqs:
+            self.request_records.append(
+                    RequestRecord(
+                        seq_id=seq.seq_id,
+                        num_prompt_tokens=seq.num_prompt_tokens,
+                        num_output_tokens=seq.num_completion_tokens,
+                        arrival_time=seq.arrival_time,
+                        token_times=seq.token_times.copy(),
+                        num_preemptions=seq.num_preemptions,
+                        )
+                    )
         t3 = perf_counter()
         record = StepRecord(
-            is_prefill=is_prefill,
-            num_seqs=len(seqs),
-            num_tokens=abs(num_tokens),
-            wall=t3 - t0,
-            cpu_schedule=t1 - t0,
-            cpu_postprocess=t3 - t2,
-            **self.model_runner.last_timing,
-        )
+                is_prefill=is_prefill,
+                num_seqs=len(seqs),
+                num_tokens=abs(num_tokens),
+                wall=t3 - t0,
+                cpu_schedule=t1 - t0,
+                cpu_postprocess=t3 - t2,
+                seq_ids=[seq.seq_id for seq in seqs],
+                finished=[seq.seq_id for seq in finished_seqs],
+                preempted=self.scheduler.preempted.copy(),
+                **self.model_runner.last_timing,
+                )
 
         self.step_records.append(record)
 
@@ -81,11 +98,11 @@ class LLMEngine:
         return self.scheduler.is_finished()
 
     def generate(
-        self,
-        prompts: list[str] | list[list[int]],
-        sampling_params: SamplingParams | list[SamplingParams],
-        use_tqdm: bool = True,
-    ) -> list[str]:
+            self,
+            prompts: list[str] | list[list[int]],
+            sampling_params: SamplingParams | list[SamplingParams],
+            use_tqdm: bool = True,
+            ) -> list[str]:
         pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
@@ -103,7 +120,7 @@ class LLMEngine:
             pbar.set_postfix({
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
-            })
+                })
             for seq_id, token_ids in output:
                 outputs[seq_id] = token_ids
                 pbar.update(1)

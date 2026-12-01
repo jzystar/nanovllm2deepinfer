@@ -3,7 +3,7 @@ from enum import Enum, auto
 from itertools import count
 
 from nanovllm.sampling_params import SamplingParams
-
+from time import perf_counter
 
 class SequenceStatus(Enum):
     WAITING = auto()
@@ -18,6 +18,9 @@ class Sequence:
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
+        self.arrival_time = perf_counter()
+        self.token_times = []
+        self.num_preemptions = 0
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
